@@ -28,7 +28,7 @@
 // Public interface:
 //   initTables()
 //       Build all tables.  Idempotent and silent.
-//   solveCube(facelets, nodeBudget = 2000)  (v2 uses at least 10k deterministic probes)
+//   solveCube(facelets, nodeBudget = 2000)  (v4 uses at least 100k deterministic probes)
 //       Solve a 54-character Kociemba-order facelet string.  Returns
 //       { moves, length, probes, error }.  moves is an array of strings such as
 //       "U", "R2", "F'".  error is null for a valid cube; length is moves.length.
@@ -83,6 +83,10 @@ const N_PERM_SYM = 2768;
 const N_MPERM = 24;
 const N_SLICE = 495;
 const N_COMB = 140;
+const N_FLIP_SLICE = N_FLIP * N_SLICE;
+const N_FLIP_SLICE_SYM = 64430;
+const N_P1_EXACT = N_FLIP_SLICE_SYM * N_TWST;
+const P1_EXACT_DEPTH = 9;
 
 const SYM_E2C_MAGIC = 0x00dddd00;
 const MOVE_NAMES = ['U', 'U2', "U'", 'R', 'R2', "R'", 'F', 'F2', "F'", 'D', 'D2', "D'", 'L', 'L2', "L'", 'B', 'B2', "B'"];
@@ -493,6 +497,20 @@ const MPermConj = new Uint8Array(N_MPERM * 16);
 const CCombPMove = new Uint8Array(N_COMB * N_MOVES2);
 const CCombPConj = new Uint8Array(N_COMB * 16);
 
+// Exact phase-1 (FlipUDSlice symmetry coordinate x raw corner twist) tables.
+// The raw FlipUDSlice coordinate is slice*2048+flip.  FlipSliceR2S maps every
+// raw coordinate to (equivalence-class << 4) | symmetry using the same conjugation
+// convention as min2phase's other symmetry coordinates.
+const FlipSliceS2R = new Uint32Array(N_FLIP_SLICE_SYM);
+const FlipSliceSelfSym = new Uint16Array(N_FLIP_SLICE_SYM);
+const FlipSliceR2S = new Int32Array(N_FLIP_SLICE);
+const FlipSliceMove = new Uint32Array(N_FLIP_SLICE_SYM * N_MOVES);
+const TwistMoveRaw = new Uint16Array(N_TWST * N_MOVES);
+const TwistConjRaw = new Uint16Array(N_TWST * 16);
+let P1ExactPrun = null;
+let flipSliceReady = false;
+let p1ExactCounts = null;
+
 const TWST_FLIP_SIZE = N_FLIP * N_TWST_SYM;
 const SLICE_TWST_SIZE = N_SLICE * N_TWST_SYM;
 const SLICE_FLIP_SIZE = N_SLICE * N_FLIP_SYM;
@@ -702,6 +720,140 @@ function initBasic() {
   basicReady = true;
 }
 
+function getFlipSliceRaw(cc) {
+  return cc.getSlice() * N_FLIP + cc.getFlip();
+}
+
+function setFlipSliceRaw(cc, raw) {
+  cc.setSlice((raw / N_FLIP) | 0);
+  cc.setFlip(raw % N_FLIP);
+}
+
+/** Build the combined FlipUDSlice symmetry coordinate and raw twist helpers. */
+function initFlipSliceTables() {
+  if (flipSliceReady) return;
+  initBasic();
+
+  FlipSliceR2S.fill(-1);
+  const c = new CubieCube();
+  const d = new CubieCube();
+  let count = 0;
+  for (let raw = 0; raw < N_FLIP_SLICE; raw++) {
+    if (FlipSliceR2S[raw] >= 0) continue;
+    setFlipSliceRaw(c, raw);
+    for (let s = 0; s < 16; s++) {
+      CubieCube.EdgeConjugate(c, s, d);
+      const conjRaw = getFlipSliceRaw(d);
+      FlipSliceR2S[conjRaw] = (count << 4) | s;
+      if (conjRaw === raw) FlipSliceSelfSym[count] |= 1 << s;
+    }
+    FlipSliceS2R[count++] = raw;
+  }
+  if (count !== N_FLIP_SLICE_SYM) {
+    throw new Error(`internal FlipUDSlice symmetry count mismatch: ${count}`);
+  }
+
+  for (let i = 0; i < N_FLIP_SLICE_SYM; i++) {
+    setFlipSliceRaw(c, FlipSliceS2R[i]);
+    for (let m = 0; m < N_MOVES; m++) {
+      CubieCube.EdgeMult(c, moveCube[m], d);
+      FlipSliceMove[i * N_MOVES + m] = FlipSliceR2S[getFlipSliceRaw(d)];
+    }
+  }
+
+  for (let i = 0; i < N_TWST; i++) {
+    c.ca.set(I8);
+    c.setTwst(i);
+    for (let m = 0; m < N_MOVES; m++) {
+      CubieCube.CornMult(c, moveCube[m], d);
+      TwistMoveRaw[i * N_MOVES + m] = d.getTwst();
+    }
+    for (let s = 0; s < 16; s++) {
+      // Desired table entry: S(s) * twist * S(s)^-1.  CornConjugate
+      // implements S(idx)^-1 * twist * S(idx), so pass the inverse symmetry.
+      CubieCube.CornConjugate(c, SymMultInv[s], d);
+      TwistConjRaw[i * 16 + s] = d.getTwst();
+    }
+  }
+  flipSliceReady = true;
+}
+
+/**
+ * Generate the depth-capped exact phase-1 pruning table.  Values 0..9 are exact;
+ * value 10 means "distance at least 10" (the true maximum is 12).  The cap is
+ * deliberate: generating depth 9 requires expanding only the 8.8 million states
+ * through depth 8, while the full depth-10 frontier is 8.6 times larger.
+ */
+function initP1ExactPrun() {
+  if (P1ExactPrun) return;
+  initFlipSliceTables();
+  const dist = new Uint8Array(N_P1_EXACT);
+  dist.fill(P1_EXACT_DEPTH + 1);
+  dist[0] = 0;
+
+  const nWords = (N_P1_EXACT + 31) >> 5;
+  let current = new Uint32Array(nWords);
+  let next = new Uint32Array(nWords);
+  current[0] = 1;
+  const counts = new Array(P1_EXACT_DEPTH + 2).fill(0);
+  counts[0] = 1;
+
+  for (let depth = 0; depth < P1_EXACT_DEPTH; depth++) {
+    next.fill(0);
+    const value = depth + 1;
+    let produced = 0;
+    for (let wordIndex = 0; wordIndex < nWords; wordIndex++) {
+      let word = current[wordIndex];
+      while (word !== 0) {
+        const lowest = word & -word;
+        const bit = 31 - Math.clz32(lowest);
+        const idx = (wordIndex << 5) + bit;
+        word ^= lowest;
+        const fsClass = (idx / N_TWST) | 0;
+        const twst = idx - fsClass * N_TWST;
+        const fsBase = fsClass * N_MOVES;
+        const twBase = twst * N_MOVES;
+        for (let m = 0; m < N_MOVES; m++) {
+          const fs = FlipSliceMove[fsBase + m];
+          const cls2 = fs >> 4;
+          const sym = fs & 15;
+          const twstAfterMove = TwistMoveRaw[twBase + m];
+          // Normalize the cube so the FlipUDSlice symmetry index becomes zero.
+          const twst2 = TwistConjRaw[twstAfterMove * 16 + sym];
+          const idx2 = cls2 * N_TWST + twst2;
+          if (dist[idx2] === P1_EXACT_DEPTH + 1) {
+            dist[idx2] = value;
+            next[idx2 >> 5] |= 1 << (idx2 & 31);
+            produced++;
+            // A FlipUDSlice class with self-symmetries has several equivalent
+            // twist representatives.  Fill them only when the primary entry is
+            // newly reached, exactly as in Kociemba's table generation.
+            const selfSym = FlipSliceSelfSym[cls2];
+            for (let j = 1; j < 16; j++) {
+              if (((selfSym >> j) & 1) === 0) continue;
+              const altTwst = TwistConjRaw[twst2 * 16 + j];
+              const altIdx = cls2 * N_TWST + altTwst;
+              if (dist[altIdx] === P1_EXACT_DEPTH + 1) {
+                dist[altIdx] = value;
+                next[altIdx >> 5] |= 1 << (altIdx & 31);
+                produced++;
+              }
+            }
+          }
+        }
+      }
+    }
+    counts[value] = produced;
+    const tmp = current;
+    current = next;
+    next = tmp;
+  }
+  // Count the entries left at the "10 or more" lower-bound sentinel.
+  counts[P1_EXACT_DEPTH + 1] = N_P1_EXACT - counts.slice(0, P1_EXACT_DEPTH + 1).reduce((a, b) => a + b, 0);
+  P1ExactPrun = dist;
+  p1ExactCounts = counts;
+}
+
 function initRawSymPrun(PrunTable, N_RAW, N_SYM, RawMove, RawConj, SymMoveTable, SelfSym, PrunFlag) {
   const SYM_SHIFT = PrunFlag & 0xf;
   const E2C_MAGIC = ((PrunFlag >> 4) & 1) === 1 ? SYM_E2C_MAGIC : 0;
@@ -794,6 +946,7 @@ function initRawSymPrun(PrunTable, N_RAW, N_SYM, RawMove, RawConj, SymMoveTable,
 export function initTables() {
   if (tablesReady) return;
   initBasic();
+  initP1ExactPrun();
   if (USE_TWST_FLIP_PRUN) {
     TwstFlipPrunMax = initRawSymPrun(
       TwstFlipPrun, N_FLIP, N_TWST_SYM,
@@ -827,6 +980,10 @@ class CoordCube {
     this.prun = 0;
     this.twstc = 0;
     this.flipc = 0;
+    this.fsClass = 0;
+    this.fsSym = 0;
+    this.twstRaw = 0;
+    this.p1Exact = 0;
   }
 
   set(node) {
@@ -838,6 +995,10 @@ class CoordCube {
       this.twstc = node.twstc;
       this.flipc = node.flipc;
     }
+    this.fsClass = node.fsClass;
+    this.fsSym = node.fsSym;
+    this.twstRaw = node.twstRaw;
+    this.p1Exact = node.p1Exact;
   }
 
   calcPruning() {
@@ -851,6 +1012,11 @@ class CoordCube {
       USE_TWST_FLIP_PRUN ? getPruningMax(TwstFlipPrunMax, TwstFlipPrun,
         ((this.twst >> 3) << 11) | FlipS2RF[this.flip ^ (this.twst & 7)]) : 0,
     );
+  }
+
+  calcP1Exact() {
+    this.p1Exact = P1ExactPrun[this.fsClass * N_TWST + TwistConjRaw[this.twstRaw * 16 + this.fsSym]];
+    return this.p1Exact;
   }
 
   setWithPrun(cc, depth) {
@@ -876,21 +1042,31 @@ class CoordCube {
         getPruningMax(TwstFlipPrunMax, TwstFlipPrun,
           ((this.twstc >> 3) << 11) | FlipS2RF[this.flipc ^ (this.twstc & 7)]));
     }
+    const fs = FlipSliceR2S[getFlipSliceRaw(cc)];
+    this.fsClass = fs >> 4;
+    this.fsSym = fs & 15;
+    this.twstRaw = cc.getTwst();
+    this.prun = Math.max(this.prun, this.calcP1Exact());
+    if (this.prun > depth) return false;
     return this.prun <= depth;
   }
 
   doMovePrun(cc, m) {
-    this.slice = SliceMove[cc.slice * N_MOVES + m];
-    this.flip = FlipMove[(cc.flip >> 3) * N_MOVES + Sym8Move[(m << 3) | (cc.flip & 7)]] ^ (cc.flip & 7);
-    this.twst = TwstMove[(cc.twst >> 3) * N_MOVES + Sym8Move[(m << 3) | (cc.twst & 7)]] ^ (cc.twst & 7);
-    this.prun = Math.max(
-      getPruningMax(SliceTwstPrunMax, SliceTwstPrun,
-        (this.twst >> 3) * N_SLICE + SliceConj[(this.slice << 3) | (this.twst & 7)]),
-      getPruningMax(SliceFlipPrunMax, SliceFlipPrun,
-        (this.flip >> 3) * N_SLICE + SliceConj[(this.slice << 3) | (this.flip & 7)]),
-      USE_TWST_FLIP_PRUN ? getPruningMax(TwstFlipPrunMax, TwstFlipPrun,
-        ((this.twst >> 3) << 11) | FlipS2RF[this.flip ^ (this.twst & 7)]) : 0,
-    );
+    // Exact full phase-1 coordinate tracking.  The FlipUDSlice symmetry move is
+    // applied to the symmetry-conjugated move, following Kociemba's recurrence:
+    // s^-1 n s m = (s' s)^-1 n' (s' s), with m1 = s m s^-1.
+    const symMove = SymMove[cc.fsSym * N_MOVES + m];
+    const fsNext = FlipSliceMove[cc.fsClass * N_MOVES + symMove];
+    this.fsClass = fsNext >> 4;
+    this.fsSym = SymMult[(fsNext & 15) * 16 + cc.fsSym];
+    this.twstRaw = TwistMoveRaw[cc.twstRaw * N_MOVES + m];
+    this.calcP1Exact();
+    // The depth-capped exact FlipUDSlice x twist distance is at least as
+    // strong as the pairwise projections for virtually every search node, and
+    // measuring it separately is what makes the deeper continuation budgets
+    // affordable.  Using it directly avoids three random-memory pruning probes
+    // per phase-1 tree node.
+    this.prun = this.p1Exact;
     return this.prun;
   }
 
@@ -1119,11 +1295,6 @@ class Search {
         let prun = this.nodeUD[maxl].doMovePrun(node, m);
         if (prun > maxl) break;
         if (prun === maxl) continue;
-        if (USE_CONJ_PRUN) {
-          prun = this.nodeUD[maxl].doMovePrunConj(node, m);
-          if (prun > maxl) break;
-          if (prun === maxl) continue;
-        }
         this.move[this.depth1 - maxl] = m;
         this.valid1 = Math.min(this.valid1, this.depth1 - maxl);
         const ret = this.phase1(this.nodeUD[maxl], maxl - 1, axis);
@@ -1225,10 +1396,10 @@ export function solveCube(facelets, nodeBudget = 2000) {
   const requestedBudget = Math.max(0, Math.floor(Number.isFinite(nodeBudget) ? nodeBudget : 0));
   // v2 deliberately uses the otherwise idle time budget for deeper deterministic
   // continuation search.  The original API's probe count is a work quantum, not a
-  // correctness requirement; 10k probes is the measured quality/time knee for the
+  // correctness requirement; 100k probes is the measured quality/time point for the
   // shallow 16--18 move competition distribution (see IMPROVEMENT-REPORT.md).
   // Larger caller-supplied budgets are still honoured exactly.
-  const budget = Math.max(requestedBudget, 10000);
+  const budget = Math.max(requestedBudget, 100000);
 
   // Competition cubes are generated by 16--18 noncancelling face turns, so a
   // depth-19 search always has a solution there and tends to produce shorter
@@ -1254,5 +1425,20 @@ export function solveCube(facelets, nodeBudget = 2000) {
 export const _internals = {
   Search,
   initTables,
-  constants: { N_FLIP, N_TWST, N_PERM, N_PERM_SYM, N_SLICE, N_COMB },
+  CubieCube,
+  SymCube,
+  SymMultInv,
+  moveCube,
+  I8,
+  FlipSliceMove,
+  TwistMoveRaw,
+  TwistConjRaw,
+  FlipSliceSelfSym,
+  get P1ExactPrun() { return P1ExactPrun; },
+  FlipSliceR2S,
+  initFlipSliceTables,
+  initP1ExactPrun,
+  get p1ExactCounts() { return p1ExactCounts; },
+  get flipSliceReady() { return flipSliceReady; },
+  constants: { N_FLIP, N_TWST, N_PERM, N_PERM_SYM, N_SLICE, N_COMB, N_FLIP_SLICE_SYM, N_P1_EXACT },
 };
