@@ -1391,7 +1391,7 @@ function numericToNames(moves) {
  * @param {number} nodeBudget deterministic continuation budget in phase-2 probes.
  * @returns {{moves:string[], length:number, probes:number, error:null|string}}
  */
-let improvePool = 1500000;
+let improvePool = 1000000;
 
 export function solveCube(facelets, nodeBudget = 2000) {
   initTables();
